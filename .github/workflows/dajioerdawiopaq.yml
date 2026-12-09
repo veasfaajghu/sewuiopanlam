@@ -124,12 +124,6 @@ jobs:
         run: |
           wget -q https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb
           sudo dpkg -i cloudflared-linux-amd64.deb
-          
-          # Tunnel for Web UI (Port 5001)
-          cloudflared tunnel --protocol http2 --url http://127.0.0.1:5001 > cloudflared_web.log 2>&1 &
-          
-          # Tunnel for Telegram Stream Proxy (Port 5000)
-          cloudflared tunnel --protocol http2 --url http://127.0.0.1:5000 > cloudflared_tg.log 2>&1 &
 
       - name: 🌐 Announce Public Live URLs & Dispatch
         env:
@@ -137,13 +131,95 @@ jobs:
           SECRET_DISCORD: ${{ secrets.DISCORD_WEBHOOK_URL }}
         run: |
           DISCORD_WEBHOOK="${INPUT_DISCORD:-$SECRET_DISCORD}"
+          WARP_BYPASSED=0
+
+          start_tunnel() {
+            local label="$1"
+            local port="$2"
+            local log_file="$3"
+            local pid_file="$4"
+            local url_regex='https://[-0-9a-z]+\.trycloudflare\.com'
+            local attempt
+
+            for attempt in 1 2 3 4; do
+              if [ "$attempt" -eq 3 ] && [ "$WARP_BYPASSED" -eq 0 ] && command -v warp-cli >/dev/null 2>&1; then
+                echo "⚠️ ${label} quick tunnel stalled under WARP (attempt ${attempt}). Bypassing WARP temporarily for registration..."
+                sudo warp-cli --accept-tos disconnect || true
+                WARP_BYPASSED=1
+                sleep 2
+              fi
+
+              rm -f "$log_file" "$pid_file"
+              echo "🔌 Starting ${label} tunnel on 127.0.0.1:${port} (attempt ${attempt}/4)..."
+              cloudflared tunnel --no-autoupdate --protocol http2 --edge-ip-version 4 --url "http://127.0.0.1:${port}" > "$log_file" 2>&1 &
+              local pid=$!
+              echo "$pid" > "$pid_file"
+
+              local i=0
+              while [ "$i" -lt 15 ]; do
+                if [ -f "$log_file" ] && grep -qE "$url_regex" "$log_file"; then
+                  echo "✅ ${label} tunnel established on attempt ${attempt}."
+                  return 0
+                fi
+                if ! kill -0 "$pid" 2>/dev/null; then
+                  echo "❌ ${label} cloudflared exited early (attempt ${attempt}). Log tail:"
+                  tail -n 30 "$log_file" || true
+                  break
+                fi
+                sleep 2
+                i=$((i + 1))
+              done
+
+              if kill -0 "$pid" 2>/dev/null; then
+                echo "⏱️ ${label} tunnel timed out after 30s (attempt ${attempt}). Log tail:"
+                tail -n 30 "$log_file" || true
+                kill "$pid" 2>/dev/null || true
+                wait "$pid" 2>/dev/null || true
+              fi
+
+              if [ "$attempt" -lt 4 ]; then
+                sleep 5
+              fi
+            done
+
+            echo "❌ Failed to establish ${label} tunnel after 4 attempts."
+            return 1
+          }
 
           echo "Waiting for Cloudflare tunnels to establish..."
-          while ! grep -q 'https://[-0-9a-z]*\.trycloudflare\.com' cloudflared_web.log; do sleep 3; done
-          while ! grep -q 'https://[-0-9a-z]*\.trycloudflare\.com' cloudflared_tg.log; do sleep 3; done
-          
-          WEB_URL=$(grep -o 'https://[-0-9a-z]*\.trycloudflare\.com' cloudflared_web.log | head -n1)
-          TG_URL=$(grep -o 'https://[-0-9a-z]*\.trycloudflare\.com' cloudflared_tg.log | head -n1)
+          start_tunnel "Web UI" 5001 cloudflared_web.log cloudflared_web.pid
+          sleep 3
+          start_tunnel "Telegram Stream Proxy" 5000 cloudflared_tg.log cloudflared_tg.pid
+
+          if [ "$WARP_BYPASSED" -eq 1 ] && command -v warp-cli >/dev/null 2>&1; then
+            echo "🛡️ Restoring Cloudflare WARP tunnel..."
+            sudo warp-cli --accept-tos connect || true
+            sleep 5
+            WEB_PID=$(cat cloudflared_web.pid 2>/dev/null || echo "")
+            TG_PID=$(cat cloudflared_tg.pid 2>/dev/null || echo "")
+            if ! kill -0 "$WEB_PID" 2>/dev/null || ! kill -0 "$TG_PID" 2>/dev/null; then
+              echo "⚠️ WARP reconnect interrupted a quick tunnel; keeping WARP disconnected for tunnel stability."
+              sudo warp-cli --accept-tos disconnect || true
+              sleep 2
+              if ! kill -0 "$WEB_PID" 2>/dev/null; then
+                start_tunnel "Web UI" 5001 cloudflared_web.log cloudflared_web.pid
+              fi
+              if ! kill -0 "$TG_PID" 2>/dev/null; then
+                sleep 3
+                start_tunnel "Telegram Stream Proxy" 5000 cloudflared_tg.log cloudflared_tg.pid
+              fi
+            else
+              echo "✅ Cloudflare WARP restored cleanly alongside active tunnels."
+            fi
+          fi
+
+          WEB_URL=$(grep -oE 'https://[-0-9a-z]+\.trycloudflare\.com' cloudflared_web.log | head -n1)
+          TG_URL=$(grep -oE 'https://[-0-9a-z]+\.trycloudflare\.com' cloudflared_tg.log | head -n1)
+
+          if [ -z "$WEB_URL" ] || [ -z "$TG_URL" ]; then
+            echo "❌ Missing tunnel URL(s): WEB_URL='${WEB_URL}' TG_URL='${TG_URL}'"
+            exit 1
+          fi
 
           # ====================================================================
           # SECURITY: If Discord Webhook is provided, hide URLs from public logs!
