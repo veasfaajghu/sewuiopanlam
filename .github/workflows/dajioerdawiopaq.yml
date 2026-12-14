@@ -16,6 +16,16 @@ on:
         required: false
         type: string
         default: ''
+      enable_tailscale_funnel:
+        description: 'Expose permanent HTTPS via Tailscale Funnel (requires TAILSCALE_AUTHKEY secret)'
+        required: false
+        type: string
+        default: 'false'
+      discovery_gist_id:
+        description: 'Optional GitHub Gist ID to auto-publish active URLs JSON (for PureBit)'
+        required: false
+        type: string
+        default: ''
 
 jobs:
   deploy-compose:
@@ -24,7 +34,7 @@ jobs:
     permissions:
       contents: read
       packages: read # Allows pulling private GHCR container images
-    
+
     steps:
       - name: 📥 Checkout Repository
         uses: actions/checkout@v4
@@ -41,13 +51,21 @@ jobs:
         with:
           stack: ipv4 # Enables IPv4 routing only to prevent IPv6 drops
 
+      - name: 🕸️ Connect Optional Tailscale Mesh (Zero-Domain Permanent Node)
+        if: ${{ secrets.TAILSCALE_AUTHKEY != '' }}
+        uses: tailscale/github-action@v4
+        with:
+          authkey: ${{ secrets.TAILSCALE_AUTHKEY }}
+          hostname: ${{ secrets.TAILSCALE_HOSTNAME || 'neon-archive-gh' }}
+          args: --accept-routes=false
+
       - name: ⚙️ Prepare Environment & Shared Directories
         env:
           ENV_URL: ${{ inputs.env_url || secrets.ENV_URL }}
           ENV_FILE_CONTENT: ${{ secrets.ENV_FILE }}
         run: |
           echo "Setting up runtime environment configuration..."
-          
+
           # Tier 1: Download from Remote Cloud Storage URL (GCP / S3 / Gist)
           if [ -n "$ENV_URL" ]; then
             echo "🌐 Detected Remote ENV URL. Downloading configuration from cloud..."
@@ -110,13 +128,13 @@ jobs:
           REPO_LOWER=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
           export IMAGE_WEB="${CUSTOM_IMAGE_WEB:-ghcr.io/${REPO_LOWER}:latest}"
           export IMAGE_TELEGRAM="${CUSTOM_IMAGE_TELEGRAM:-ghcr.io/${REPO_LOWER}-telegram:latest}"
-          
+
           echo "====================================================="
           echo "🐳 Launching Docker Compose with Target Images:"
           echo "🌐 Web Image:      $IMAGE_WEB"
           echo "🎵 Telegram Image: $IMAGE_TELEGRAM"
           echo "====================================================="
-          
+
           docker compose pull || true
           docker compose up -d
 
@@ -129,9 +147,23 @@ jobs:
         env:
           INPUT_DISCORD: ${{ github.event.inputs.discord_webhook }}
           SECRET_DISCORD: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          CF_TUNNEL_TOKEN: ${{ secrets.CLOUDFLARE_TUNNEL_TOKEN }}
+          CF_TUNNEL_URL: ${{ secrets.CLOUDFLARE_TUNNEL_URL }}
+          ENABLE_TS_FUNNEL: ${{ github.event.inputs.enable_tailscale_funnel }}
+          SECRET_TS_FUNNEL: ${{ secrets.TAILSCALE_FUNNEL }}
+          INPUT_GIST_ID: ${{ github.event.inputs.discovery_gist_id }}
+          SECRET_GIST_ID: ${{ secrets.DISCOVERY_GIST_ID }}
+          GIST_TOKEN: ${{ secrets.DISCOVERY_GIST_TOKEN }}
         run: |
           DISCORD_WEBHOOK="${INPUT_DISCORD:-$SECRET_DISCORD}"
           WARP_BYPASSED=0
+
+          if [ -n "$CF_TUNNEL_TOKEN" ]; then
+            echo "::add-mask::$CF_TUNNEL_TOKEN"
+          fi
+          if [ -n "$GIST_TOKEN" ]; then
+            echo "::add-mask::$GIST_TOKEN"
+          fi
 
           start_tunnel() {
             local label="$1"
@@ -186,7 +218,7 @@ jobs:
             return 1
           }
 
-          echo "Waiting for Cloudflare tunnels to establish..."
+          echo "Waiting for Cloudflare quick tunnels to establish..."
           start_tunnel "Web UI" 5001 cloudflared_web.log cloudflared_web.pid
           sleep 3
           start_tunnel "Telegram Stream Proxy" 5000 cloudflared_tg.log cloudflared_tg.pid
@@ -222,18 +254,105 @@ jobs:
           fi
 
           # ====================================================================
+          # OPTIONAL LAYER A: Permanent Cloudflare Named Tunnel (Parallel)
+          # ====================================================================
+          NAMED_URL=""
+          if [ -n "$CF_TUNNEL_TOKEN" ]; then
+            echo "🔗 Starting optional Cloudflare Named Tunnel (--protocol http2)..."
+            cloudflared tunnel --no-autoupdate --protocol http2 --edge-ip-version 4 run --token "$CF_TUNNEL_TOKEN" > cloudflared_named.log 2>&1 &
+            NAMED_PID=$!
+            echo "$NAMED_PID" > cloudflared_named.pid
+            for _ in $(seq 1 10); do
+              if grep -q "Registered tunnel connection" cloudflared_named.log 2>/dev/null; then
+                echo "✅ Cloudflare Named Tunnel connected."
+                break
+              fi
+              sleep 2
+            done
+            if [ -n "$CF_TUNNEL_URL" ]; then
+              NAMED_URL="${CF_TUNNEL_URL%/}"
+            fi
+          fi
+
+          # ====================================================================
+          # OPTIONAL LAYER B: Tailscale Mesh / Funnel Permanent URL (Zero Domain)
+          # ====================================================================
+          TS_URL=""
+          if command -v tailscale >/dev/null 2>&1 && tailscale status >/dev/null 2>&1; then
+            TS_DNS=$(tailscale status --json 2>/dev/null | python3 -c "import sys, json; d=json.load(sys.stdin); print((d.get('Self',{}).get('DNSName') or '').rstrip('.'))" 2>/dev/null || echo "")
+            if [ -n "$TS_DNS" ]; then
+              if [ "$ENABLE_TS_FUNNEL" = "true" ] || [ "$SECRET_TS_FUNNEL" = "true" ]; then
+                echo "🌐 Enabling Tailscale Funnel HTTPS on port 5001..."
+                if sudo tailscale funnel --bg 5001 >/dev/null 2>&1; then
+                  TS_URL="https://${TS_DNS}"
+                else
+                  echo "⚠️ Tailscale Funnel failed (check tailnet ACLs); falling back to private Tailnet URL."
+                  TS_URL="http://${TS_DNS}:5001"
+                fi
+              else
+                TS_URL="http://${TS_DNS}:5001"
+              fi
+              echo "✅ Tailscale node URL resolved."
+            fi
+          fi
+
+          # Pick best PureBit OpenSubsonic server URL (Permanent > Tailscale > 6h TryCloudflare)
+          ANDROID_URL="${NAMED_URL:-${TS_URL:-$WEB_URL}}"
+          ANDROID_MODE="6h Quick Tunnel (TryCloudflare)"
+          if [ -n "$NAMED_URL" ]; then
+            ANDROID_MODE="Permanent (Cloudflare Named Tunnel)"
+          elif [ -n "$TS_URL" ]; then
+            ANDROID_MODE="Permanent (Tailscale)"
+          fi
+
+          # ====================================================================
+          # OPTIONAL LAYER C: Auto-Publish Discovery JSON to Private GitHub Gist
+          # ====================================================================
+          GIST_ID="${INPUT_GIST_ID:-$SECRET_GIST_ID}"
+          if [ -n "$GIST_ID" ] && [ -n "$GIST_TOKEN" ]; then
+            echo "📡 Publishing active endpoint discovery manifest to GitHub Gist..."
+            GIST_PAYLOAD=$(WEB_URL="$WEB_URL" TG_URL="$TG_URL" NAMED_URL="$NAMED_URL" TS_URL="$TS_URL" ANDROID_URL="$ANDROID_URL" ANDROID_MODE="$ANDROID_MODE" python3 - <<'PYEOF'
+          import json, os, datetime
+          content = {
+              "web_url": os.environ["WEB_URL"],
+              "v2_url": os.environ["WEB_URL"] + "/v2",
+              "opensubsonic_url": os.environ["ANDROID_URL"],
+              "opensubsonic_mode": os.environ["ANDROID_MODE"],
+              "stream_proxy_url": os.environ["TG_URL"],
+              "named_url": os.environ["NAMED_URL"],
+              "tailscale_url": os.environ["TS_URL"],
+              "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+              "expires_in_hours": 6,
+          }
+          print(json.dumps({"files": {"neon_archive_discovery.json": {"content": json.dumps(content, indent=2)}}}))
+          PYEOF
+            )
+            if curl -fsS -X PATCH \
+              -H "Authorization: Bearer ${GIST_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              -d "$GIST_PAYLOAD" \
+              "https://api.github.com/gists/${GIST_ID}" >/dev/null; then
+              echo "✅ Discovery Gist updated cleanly."
+            else
+              echo "⚠️ Failed to update Discovery Gist (continuing without blocking stack)."
+            fi
+          fi
+
+          # ====================================================================
           # SECURITY: If Discord Webhook is provided, hide URLs from public logs!
           # ====================================================================
           if [ -n "$DISCORD_WEBHOOK" ]; then
             echo "::add-mask::$WEB_URL"
             echo "::add-mask::$TG_URL"
+            if [ -n "$NAMED_URL" ]; then echo "::add-mask::$NAMED_URL"; fi
+            if [ -n "$TS_URL" ]; then echo "::add-mask::$TS_URL"; fi
 
             echo ""
             echo "=========================================================="
             echo "🔒 SECURE MODE ACTIVE (Public Repo Protection)"
             echo "=========================================================="
             echo "   ✅ Docker Compose Shared Stack is ONLINE!"
-            echo "   📨 Full Web UI and Stream Proxy URLs sent PRIVATELY to Discord!"
+            echo "   📨 Full Web UI, Stream Proxy & PureBit URLs sent PRIVATELY to Discord!"
             echo "   🛡️ URLs are HIDDEN from public logs to protect your server"
             echo "      from unauthorized public browsing or tampering."
             echo "   ⏱️ Max Runtime: Up to 6 Hours"
@@ -241,25 +360,41 @@ jobs:
             echo ""
 
             echo "### 🔒 Docker Compose Shared Stack (Secure Mode)" >> "$GITHUB_STEP_SUMMARY"
-            echo "Web UI and Stream Proxy access links have been securely dispatched to your **Discord webhook**." >> "$GITHUB_STEP_SUMMARY"
+            echo "Web UI, Stream Proxy, and PureBit OpenSubsonic access links have been securely dispatched to your **Discord webhook**." >> "$GITHUB_STEP_SUMMARY"
             echo "> 🛡️ Access URLs are masked in public logs to keep your server and accounts safe." >> "$GITHUB_STEP_SUMMARY"
 
-            PAYLOAD=$(cat <<EOF
-          {
-            "embeds": [{
-              "title": "🌌 Docker Compose Shared Stack Online!",
-              "description": "Your sovereign full-stack engine is fully hydrated and running.",
-              "color": 65535,
-              "fields": [
-                { "name": "🌐 Web UI (V2 React)", "value": "[Open V2 MSR Farm Controller](${WEB_URL}/v2)", "inline": false },
-                { "name": "🌐 Web UI (V1 Legacy)", "value": "[Open V1 Dashboard](${WEB_URL})", "inline": false },
-                { "name": "🎵 Stream Proxy", "value": "[Stream Proxy Link](${TG_URL})", "inline": false },
-                { "name": "⏱️ Runtime", "value": "Up to 6 Hours", "inline": true }
-              ],
-              "footer": { "text": "Neon Archive Sovereign Infrastructure" }
-            }]
-          }
-          EOF
+            PAYLOAD=$(WEB_URL="$WEB_URL" TG_URL="$TG_URL" NAMED_URL="$NAMED_URL" TS_URL="$TS_URL" ANDROID_URL="$ANDROID_URL" ANDROID_MODE="$ANDROID_MODE" python3 - <<'PYEOF'
+          import json, os
+
+          web_url = os.environ["WEB_URL"]
+          tg_url = os.environ["TG_URL"]
+          named_url = os.environ["NAMED_URL"]
+          ts_url = os.environ["TS_URL"]
+          android_url = os.environ["ANDROID_URL"]
+          android_mode = os.environ["ANDROID_MODE"]
+
+          fields = [
+              {"name": "🌐 Web UI (V2 React)", "value": f"[Open V2 Controller]({web_url}/v2)", "inline": False},
+              {"name": "🌐 Web UI (V1 Legacy)", "value": f"[Open V1 Dashboard]({web_url})", "inline": False},
+              {"name": "📱 PureBit OpenSubsonic URL", "value": f"`{android_url}`\nMode: *{android_mode}*", "inline": False},
+              {"name": "🎵 Stream Proxy (:5000)", "value": f"[Stream Proxy Link]({tg_url})", "inline": False},
+          ]
+          if named_url:
+              fields.append({"name": "🔗 Permanent Domain", "value": f"[Open Permanent URL]({named_url}/v2)", "inline": True})
+          if ts_url:
+              fields.append({"name": "🕸️ Tailscale URL", "value": f"`{ts_url}`", "inline": True})
+          fields.append({"name": "⏱️ Runtime", "value": "Up to 6 Hours", "inline": True})
+
+          print(json.dumps({
+              "embeds": [{
+                  "title": "🌌 Docker Compose Shared Stack Online!",
+                  "description": "Your sovereign full-stack & OpenSubsonic engine is fully hydrated and running.",
+                  "color": 65535,
+                  "fields": fields,
+                  "footer": {"text": "Neon Archive Sovereign Infrastructure"},
+              }]
+          }))
+          PYEOF
             )
             curl -s -H "Content-Type: application/json" -X POST -d "$PAYLOAD" "$DISCORD_WEBHOOK" >/dev/null || true
 
@@ -269,9 +404,12 @@ jobs:
             echo "⚠️  WARNING: NO DISCORD WEBHOOK PROVIDED (URLs Visible in Public Logs)"
             echo "=========================================================="
             echo "🌌 DOCKER COMPOSE SHARED STACK ONLINE"
-            echo "🌐 Web UI (V2 React):  $WEB_URL/v2"
-            echo "🌐 Web UI (V1 Legacy): $WEB_URL"
-            echo "🎵 Stream Proxy:       $TG_URL"
+            echo "🌐 Web UI (V2 React):        $WEB_URL/v2"
+            echo "🌐 Web UI (V1 Legacy):       $WEB_URL"
+            echo "📱 PureBit OpenSubsonic URL: $ANDROID_URL ($ANDROID_MODE)"
+            echo "🎵 Stream Proxy:             $TG_URL"
+            if [ -n "$NAMED_URL" ]; then echo "🔗 Permanent Domain:         $NAMED_URL"; fi
+            if [ -n "$TS_URL" ]; then echo "🕸️ Tailscale URL:            $TS_URL"; fi
             echo "=========================================================="
             echo "👉 TIP: Provide a discord_webhook input or secret next time to hide"
             echo "   these URLs completely from public GitHub logs!"
@@ -281,13 +419,4 @@ jobs:
             echo "### 🌌 Docker Compose Shared Stack Online" >> "$GITHUB_STEP_SUMMARY"
             echo "| Service | Link |" >> "$GITHUB_STEP_SUMMARY"
             echo "|---|---|" >> "$GITHUB_STEP_SUMMARY"
-            echo "| **Web UI (V2 React)** | [Open V2 MSR Controller](${WEB_URL}/v2) |" >> "$GITHUB_STEP_SUMMARY"
-            echo "| **Web UI (V1 Legacy)** | [Open V1 Dashboard](${WEB_URL}) |" >> "$GITHUB_STEP_SUMMARY"
-            echo "| **Stream Proxy** | [Stream Proxy](${TG_URL}) |" >> "$GITHUB_STEP_SUMMARY"
-            echo "| **Max Runtime** | Up to 6 Hours |" >> "$GITHUB_STEP_SUMMARY"
-          fi
-
-      - name: 📜 Follow Live Container Logs (Keep-Alive)
-        run: |
-          echo "Streaming live combined logs from both containers..."
-          docker compose logs -f
+            echo "| **Web UI (V2 React)** | [Open V2 Controlle
