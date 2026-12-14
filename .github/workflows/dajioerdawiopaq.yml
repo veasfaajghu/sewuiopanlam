@@ -6,10 +6,12 @@ on:
       env_url:
         description: 'Optional Remote .env URL (GCP / S3 / R2 / Gist)'
         required: false
+        type: string
         default: ''
       compose_url:
         description: 'Optional Remote docker-compose.yml URL'
         required: false
+        type: string
         default: ''
       discord_webhook:
         description: 'Discord Webhook URL (optional, to receive private access links)'
@@ -19,8 +21,8 @@ on:
       enable_tailscale_funnel:
         description: 'Expose permanent HTTPS via Tailscale Funnel (requires TAILSCALE_AUTHKEY secret)'
         required: false
-        type: string
-        default: 'false'
+        type: boolean
+        default: false
       discovery_gist_id:
         description: 'Optional GitHub Gist ID to auto-publish active URLs JSON (for PureBit)'
         required: false
@@ -51,8 +53,19 @@ jobs:
         with:
           stack: ipv4 # Enables IPv4 routing only to prevent IPv6 drops
 
+      - name: 🔍 Check Optional Tailscale Secret
+        id: check-tailscale
+        env:
+          TS_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
+        run: |
+          if [ -n "$TS_AUTHKEY" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: 🕸️ Connect Optional Tailscale Mesh (Zero-Domain Permanent Node)
-        if: ${{ secrets.TAILSCALE_AUTHKEY != '' }}
+        if: steps.check-tailscale.outputs.enabled == 'true'
         uses: tailscale/github-action@v4
         with:
           authkey: ${{ secrets.TAILSCALE_AUTHKEY }}
@@ -145,13 +158,13 @@ jobs:
 
       - name: 🌐 Announce Public Live URLs & Dispatch
         env:
-          INPUT_DISCORD: ${{ github.event.inputs.discord_webhook }}
+          INPUT_DISCORD: ${{ inputs.discord_webhook }}
           SECRET_DISCORD: ${{ secrets.DISCORD_WEBHOOK_URL }}
           CF_TUNNEL_TOKEN: ${{ secrets.CLOUDFLARE_TUNNEL_TOKEN }}
           CF_TUNNEL_URL: ${{ secrets.CLOUDFLARE_TUNNEL_URL }}
-          ENABLE_TS_FUNNEL: ${{ github.event.inputs.enable_tailscale_funnel }}
+          ENABLE_TS_FUNNEL: ${{ inputs.enable_tailscale_funnel }}
           SECRET_TS_FUNNEL: ${{ secrets.TAILSCALE_FUNNEL }}
-          INPUT_GIST_ID: ${{ github.event.inputs.discovery_gist_id }}
+          INPUT_GIST_ID: ${{ inputs.discovery_gist_id }}
           SECRET_GIST_ID: ${{ secrets.DISCOVERY_GIST_ID }}
           GIST_TOKEN: ${{ secrets.DISCOVERY_GIST_TOKEN }}
         run: |
